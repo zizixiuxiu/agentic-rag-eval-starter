@@ -7,3 +7,6 @@ data/*.db-*
 .env
 .env.*
 .DS_Store
+
+.pytest_cache/
+.ruff_cache/
