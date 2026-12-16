@@ -4,6 +4,8 @@ __pycache__/
 *.pyo
 data/*.db
 data/*.db-*
+data/*.jsonl
+data/*.json
 .env
 .env.*
 .DS_Store
