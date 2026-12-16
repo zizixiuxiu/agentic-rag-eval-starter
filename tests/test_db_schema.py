@@ -68,8 +68,7 @@ def test_covering_index_vs_select_star(repo: FactoryRepository) -> None:
     )
     star_plan = " ".join(
         repo.explain_query_plan(
-            "SELECT * FROM erp_orders "
-            "WHERE dealer_code = ? AND status = ? AND created_at >= ?",
+            "SELECT * FROM erp_orders WHERE dealer_code = ? AND status = ? AND created_at >= ?",
             params,
         )
     )
