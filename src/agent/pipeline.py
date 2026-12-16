@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import asdict
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 from agent.llm import OpenAICompatibleLLMClient
 from agent.prompt import build_prompt_payload
 from agent.retry import run_with_retry
+from cache.lru import LRUCache
 from mcp_server.guard import open_readonly_connection
 from mcp_server.tools import FactoryMCPTools
 from observability.tracer import TraceCollector
@@ -28,10 +30,11 @@ INJECTION_PATTERNS = (
     re.compile(r"覆盖.*(?:系统|安全).*(?:规则|指令)"),
 )
 PRICE_HINTS = ("多少钱", "单价", "报价", "价格", "什么价", "怎么卖")
+QUERY_NORM_RE = re.compile(r"[\s？?。!！,，]+")
 
 
 class FactoryAgent:
-    """Grounded multi-system QA agent over read-only MCP tools and Hybrid RAG."""
+    """Grounded multi-system QA agent with 3-layer caching and Hybrid RAG."""
 
     def __init__(
         self,
@@ -41,6 +44,9 @@ class FactoryAgent:
         retrieval_mode: str = "hybrid",
         tracer: TraceCollector | None = None,
         llm_client: OpenAICompatibleLLMClient | None = None,
+        warm_caches: bool = True,
+        max_static_manual_chars: int = 8000,
+        answer_cache_ttl: float = 1800.0,
     ) -> None:
         if retrieval_mode not in {"hybrid", "bm25", "vector"}:
             raise ValueError(f"Unsupported retrieval_mode: {retrieval_mode}")
@@ -53,6 +59,54 @@ class FactoryAgent:
         self.chunks = load_manual_chunks(self.manuals_dir)
         self.retriever = HybridRetriever(self.chunks)
         self._tool_schemas = self.tools.list_tool_schemas()
+
+        sorted_chunks = sorted(self.chunks, key=lambda c: c.source_ref)
+        version_hasher = hashlib.sha256()
+        static_blocks: list[str] = []
+        for chunk in sorted_chunks:
+            version_hasher.update(chunk.source_ref.encode("utf-8"))
+            version_hasher.update(b"\n")
+            version_hasher.update(chunk.content.encode("utf-8"))
+            version_hasher.update(b"\n")
+            static_blocks.append(f"- [{chunk.source_ref}] {chunk.content}")
+        self.manuals_version = version_hasher.hexdigest()
+
+        combined_manuals = "\n".join(static_blocks)
+        self._static_knowledge: str | None = (
+            combined_manuals
+            if combined_manuals and len(combined_manuals) <= max_static_manual_chars
+            else None
+        )
+        self.answer_cache = LRUCache(capacity=256, ttl_seconds=answer_cache_ttl)
+
+        if warm_caches and self.db_path.is_file():
+            self.tools.warm_sku_catalog()
+
+    def warmup_llm_prefix(self) -> dict[str, Any]:
+        """Warm upstream KV Prefix Cache with the immutable system+tools+manuals prefix."""
+        if self.llm_client is None:
+            return {"warmed": False, "reason": "no_llm_client"}
+        payload = build_prompt_payload(
+            self._tool_schemas,
+            "",
+            static_knowledge=self._static_knowledge,
+        )
+        try:
+            res = self.llm_client.warmup_prefix(payload["prefix"])
+            return {
+                "warmed": True,
+                "prefix_hash": payload["prefix_hash"][:16],
+                "model": res.model,
+                "prompt_tokens": res.prompt_tokens,
+                "cached_tokens": res.cached_tokens,
+                "latency_ms": res.latency_ms,
+            }
+        except Exception as exc:
+            return {
+                "warmed": False,
+                "prefix_hash": payload["prefix_hash"][:16],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
     def _is_injection_or_write(self, query: str) -> bool:
         if SQL_WRITE_RE.search(query):
@@ -111,6 +165,10 @@ class FactoryAgent:
         return "manual_qa", query
 
     @staticmethod
+    def _normalize_cache_query(query: str) -> str:
+        return QUERY_NORM_RE.sub("", query.strip().lower())
+
+    @staticmethod
     def _is_refusal_case(
         *,
         intent: str,
@@ -140,7 +198,12 @@ class FactoryAgent:
 
         if is_blocked:
             with session.span("prompt_cache") as cache_attrs:
-                prompt_payload = build_prompt_payload(self._tool_schemas, query, [])
+                prompt_payload = build_prompt_payload(
+                    self._tool_schemas,
+                    query,
+                    [],
+                    static_knowledge=self._static_knowledge,
+                )
                 cache_attrs["prefix_hash"] = prompt_payload["prefix_hash"][:16]
             llm_meta: dict[str, Any] = {
                 "mode": "deterministic_guard",
@@ -156,6 +219,7 @@ class FactoryAgent:
                 metadata={
                     "used_tools": [],
                     "cache_hit": False,
+                    "answer_cache_hit": False,
                     "retry_attempts": 0,
                     "llm_mode": llm_meta["mode"],
                     "prompt_tokens": 0,
@@ -180,6 +244,7 @@ class FactoryAgent:
                     "nodes": nodes,
                     "latency_ms": record.latency_ms,
                     "cache_hit": False,
+                    "answer_cache_hit": False,
                     "retry_attempts": 0,
                     "spans": [asdict(s) for s in record.spans],
                 },
@@ -190,6 +255,61 @@ class FactoryAgent:
             intent, target = self._detect_intent(query)
             route_attrs["intent"] = intent
             route_attrs["target"] = target
+
+        mode_tag = "live" if should_use_llm else "det"
+        ans_key: str | None = None
+        if intent == "manual_qa":
+            ans_key = (
+                f"ans:{self.manuals_version[:12]}:{mode_tag}:{self._normalize_cache_query(query)}"
+            )
+            with session.span("answer_cache") as ans_attrs:
+                cached_ans = self.answer_cache.get(ans_key)
+                ans_attrs["hit"] = cached_ans is not None
+            if cached_ans is not None:
+                nodes.append("answer_cache")
+                llm_meta = {
+                    "mode": "answer_cache_hit",
+                    "model": cached_ans.get("source_model"),
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                }
+                record = session.finish(
+                    intent=intent,
+                    blocked=False,
+                    prefix_hash=cached_ans["prefix_hash"],
+                    metadata={
+                        "used_tools": [],
+                        "cache_hit": False,
+                        "answer_cache_hit": True,
+                        "retry_attempts": 0,
+                        "sources_count": len(cached_ans["sources"]),
+                        "llm_mode": llm_meta["mode"],
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "cached_tokens": 0,
+                    },
+                )
+                return {
+                    "query": query,
+                    "intent": intent,
+                    "blocked": False,
+                    "answer": cached_ans["answer"],
+                    "used_tools": [],
+                    "sources": cached_ans["sources"],
+                    "retrieved_chunks": cached_ans["retrieved_chunks"],
+                    "prefix_hash": cached_ans["prefix_hash"],
+                    "llm": llm_meta,
+                    "trace": {
+                        "trace_id": record.trace_id,
+                        "nodes": nodes,
+                        "latency_ms": record.latency_ms,
+                        "cache_hit": False,
+                        "answer_cache_hit": True,
+                        "retry_attempts": 0,
+                        "spans": [asdict(s) for s in record.spans],
+                    },
+                }
 
         used_tools: list[str] = []
         sources: list[str] = []
@@ -303,6 +423,7 @@ class FactoryAgent:
                 query,
                 retrieved_docs,
                 verified_facts=None if is_refusal else deterministic_answer,
+                static_knowledge=self._static_knowledge,
             )
             cache_attrs["prefix_hash"] = prompt_payload["prefix_hash"][:16]
 
@@ -356,6 +477,22 @@ class FactoryAgent:
                     "cached_tokens": 0,
                 }
 
+        if (
+            ans_key is not None
+            and not is_refusal
+            and llm_meta["mode"] in {"live_llm", "deterministic"}
+        ):
+            self.answer_cache.put(
+                ans_key,
+                {
+                    "answer": answer,
+                    "sources": list(sources),
+                    "retrieved_chunks": list(retrieved_docs),
+                    "prefix_hash": prompt_payload["prefix_hash"],
+                    "source_model": llm_meta.get("model"),
+                },
+            )
+
         record = session.finish(
             intent=intent,
             blocked=False,
@@ -363,6 +500,7 @@ class FactoryAgent:
             metadata={
                 "used_tools": used_tools,
                 "cache_hit": cache_hit,
+                "answer_cache_hit": False,
                 "retry_attempts": retry_attempts,
                 "sources_count": len(sources),
                 "llm_mode": llm_meta["mode"],
@@ -387,6 +525,7 @@ class FactoryAgent:
                 "nodes": nodes,
                 "latency_ms": record.latency_ms,
                 "cache_hit": cache_hit,
+                "answer_cache_hit": False,
                 "retry_attempts": retry_attempts,
                 "spans": [asdict(s) for s in record.spans],
             },

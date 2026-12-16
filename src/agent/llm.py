@@ -88,12 +88,19 @@ class OpenAICompatibleLLMClient:
     def __init__(self, config: LLMConfig) -> None:
         self.config = config
 
-    def _post_once(self, *, system_prefix: str, user_suffix: str) -> LLMResponse:
+    def _post_once(
+        self,
+        *,
+        system_prefix: str,
+        user_suffix: str,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        effective_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
         endpoint = f"{self.config.base_url.rstrip('/')}/chat/completions"
         payload = {
             "model": self.config.model,
             "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
+            "max_tokens": effective_max_tokens,
             "messages": [
                 {"role": "system", "content": system_prefix},
                 {"role": "user", "content": user_suffix},
@@ -125,7 +132,7 @@ class OpenAICompatibleLLMClient:
         if not choices:
             raise NonRetryableError("LLM response missing choices")
         content = str((choices[0].get("message") or {}).get("content", "")).strip()
-        if not content:
+        if not content and effective_max_tokens > 1:
             raise NonRetryableError("LLM response returned empty content")
 
         usage = parsed.get("usage") or {}
@@ -146,11 +153,29 @@ class OpenAICompatibleLLMClient:
             raw_usage=usage,
         )
 
-    def complete(self, *, system_prefix: str, user_suffix: str) -> LLMResponse:
+    def complete(
+        self,
+        *,
+        system_prefix: str,
+        user_suffix: str,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
         result = run_with_retry(
-            lambda: self._post_once(system_prefix=system_prefix, user_suffix=user_suffix),
+            lambda: self._post_once(
+                system_prefix=system_prefix,
+                user_suffix=user_suffix,
+                max_tokens=max_tokens,
+            ),
             max_attempts=3,
             base_delay=0.2,
             max_delay=1.0,
         )
         return result.value
+
+    def warmup_prefix(self, system_prefix: str) -> LLMResponse:
+        """Warm upstream KV Prefix Cache with a 1-token completion."""
+        return self.complete(
+            system_prefix=system_prefix,
+            user_suffix="warmup: reply OK",
+            max_tokens=1,
+        )
