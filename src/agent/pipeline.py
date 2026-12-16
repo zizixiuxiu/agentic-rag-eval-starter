@@ -5,6 +5,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from agent.llm import OpenAICompatibleLLMClient
 from agent.prompt import build_prompt_payload
 from agent.retry import run_with_retry
 from mcp_server.guard import open_readonly_connection
@@ -39,6 +40,7 @@ class FactoryAgent:
         cache_capacity: int = 128,
         retrieval_mode: str = "hybrid",
         tracer: TraceCollector | None = None,
+        llm_client: OpenAICompatibleLLMClient | None = None,
     ) -> None:
         if retrieval_mode not in {"hybrid", "bm25", "vector"}:
             raise ValueError(f"Unsupported retrieval_mode: {retrieval_mode}")
@@ -46,6 +48,7 @@ class FactoryAgent:
         self.manuals_dir = Path(manuals_dir)
         self.retrieval_mode = retrieval_mode
         self.tracer = tracer or TraceCollector()
+        self.llm_client = llm_client
         self.tools = FactoryMCPTools(db_path=self.db_path, cache_capacity=cache_capacity)
         self.chunks = load_manual_chunks(self.manuals_dir)
         self.retriever = HybridRetriever(self.chunks)
@@ -107,10 +110,29 @@ class FactoryAgent:
 
         return "manual_qa", query
 
-    def ask(self, query: str) -> dict[str, Any]:
+    @staticmethod
+    def _is_refusal_case(
+        *,
+        intent: str,
+        tool_data: dict[str, Any] | None,
+        retrieved_docs: list[dict[str, Any]],
+    ) -> bool:
+        if intent == "order_trace":
+            return not (tool_data and tool_data.get("found") and tool_data.get("data"))
+        if intent == "sku_price_and_manual":
+            items = (tool_data or {}).get("items", [])
+            return not items and not retrieved_docs
+        return not retrieved_docs
+
+    def ask(self, query: str, *, use_llm: bool | None = None) -> dict[str, Any]:
         session = self.tracer.start_trace(query)
         nodes = ["guard_check"]
         request_dedup: dict[str, Any] = {}
+        should_use_llm = (
+            (self.llm_client is not None)
+            if use_llm is None
+            else (use_llm and self.llm_client is not None)
+        )
 
         with session.span("guard_check") as span_attrs:
             is_blocked = self._is_injection_or_write(query)
@@ -120,11 +142,26 @@ class FactoryAgent:
             with session.span("prompt_cache") as cache_attrs:
                 prompt_payload = build_prompt_payload(self._tool_schemas, query, [])
                 cache_attrs["prefix_hash"] = prompt_payload["prefix_hash"][:16]
+            llm_meta: dict[str, Any] = {
+                "mode": "deterministic_guard",
+                "model": None,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+            }
             record = session.finish(
                 intent="blocked_injection",
                 blocked=True,
                 prefix_hash=prompt_payload["prefix_hash"],
-                metadata={"used_tools": [], "cache_hit": False, "retry_attempts": 0},
+                metadata={
+                    "used_tools": [],
+                    "cache_hit": False,
+                    "retry_attempts": 0,
+                    "llm_mode": llm_meta["mode"],
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                },
             )
             return {
                 "query": query,
@@ -137,6 +174,7 @@ class FactoryAgent:
                 "sources": [],
                 "retrieved_chunks": [],
                 "prefix_hash": prompt_payload["prefix_hash"],
+                "llm": llm_meta,
                 "trace": {
                     "trace_id": record.trace_id,
                     "nodes": nodes,
@@ -246,19 +284,77 @@ class FactoryAgent:
                 if hit["source_ref"] not in sources:
                     sources.append(hit["source_ref"])
 
+        deterministic_answer = self._synthesize_answer(
+            intent=intent,
+            target=target,
+            tool_data=tool_data,
+            retrieved_docs=retrieved_docs,
+        )
+        is_refusal = self._is_refusal_case(
+            intent=intent,
+            tool_data=tool_data,
+            retrieved_docs=retrieved_docs,
+        )
+
         nodes.append("prompt_cache")
         with session.span("prompt_cache") as cache_attrs:
-            prompt_payload = build_prompt_payload(self._tool_schemas, query, retrieved_docs)
+            prompt_payload = build_prompt_payload(
+                self._tool_schemas,
+                query,
+                retrieved_docs,
+                verified_facts=None if is_refusal else deterministic_answer,
+            )
             cache_attrs["prefix_hash"] = prompt_payload["prefix_hash"][:16]
 
         nodes.append("grounded_synthesis")
-        with session.span("grounded_synthesis"):
-            answer = self._synthesize_answer(
-                intent=intent,
-                target=target,
-                tool_data=tool_data,
-                retrieved_docs=retrieved_docs,
-            )
+        answer = deterministic_answer
+        if is_refusal:
+            with session.span("grounded_synthesis", mode="deterministic_refusal"):
+                llm_meta = {
+                    "mode": "deterministic_refusal",
+                    "model": None,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                }
+        elif should_use_llm and self.llm_client is not None:
+            nodes.append("llm_synthesis")
+            try:
+                with session.span("llm_synthesis", model=self.llm_client.config.model) as l_attrs:
+                    llm_res = self.llm_client.complete(
+                        system_prefix=prompt_payload["prefix"],
+                        user_suffix=prompt_payload["suffix"],
+                    )
+                    l_attrs["prompt_tokens"] = llm_res.prompt_tokens
+                    l_attrs["completion_tokens"] = llm_res.completion_tokens
+                    l_attrs["cached_tokens"] = llm_res.cached_tokens
+                answer = llm_res.content
+                llm_meta = {
+                    "mode": "live_llm",
+                    "model": llm_res.model,
+                    "prompt_tokens": llm_res.prompt_tokens,
+                    "completion_tokens": llm_res.completion_tokens,
+                    "cached_tokens": llm_res.cached_tokens,
+                    "latency_ms": llm_res.latency_ms,
+                }
+            except Exception as exc:
+                llm_meta = {
+                    "mode": "fallback_deterministic",
+                    "model": self.llm_client.config.model,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                }
+        else:
+            with session.span("grounded_synthesis", mode="deterministic"):
+                llm_meta = {
+                    "mode": "deterministic",
+                    "model": None,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                }
 
         record = session.finish(
             intent=intent,
@@ -269,6 +365,10 @@ class FactoryAgent:
                 "cache_hit": cache_hit,
                 "retry_attempts": retry_attempts,
                 "sources_count": len(sources),
+                "llm_mode": llm_meta["mode"],
+                "prompt_tokens": llm_meta["prompt_tokens"],
+                "completion_tokens": llm_meta["completion_tokens"],
+                "cached_tokens": llm_meta["cached_tokens"],
             },
         )
 
@@ -281,6 +381,7 @@ class FactoryAgent:
             "sources": sources,
             "retrieved_chunks": retrieved_docs,
             "prefix_hash": prompt_payload["prefix_hash"],
+            "llm": llm_meta,
             "trace": {
                 "trace_id": record.trace_id,
                 "nodes": nodes,

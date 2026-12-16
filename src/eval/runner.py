@@ -4,13 +4,35 @@ import argparse
 import asyncio
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
+from agent.llm import OpenAICompatibleLLMClient, load_llm_config
 from agent.pipeline import FactoryAgent
 from db.schema import get_connection, init_schema, seed_demo_data
 from rag.hybrid import HybridRetriever, load_manual_chunks
+
+COMMA_NUM_RE = re.compile(r"(?<=\d),(?=\d{3}\b)")
+DECIMAL_ZERO_RE = re.compile(r"(?<=\d)\.0+\b")
+DASH_SPACE_RE = re.compile(r"\s*-\s*")
+DIGIT_UNIT_SPACE_RE = re.compile(r"(?<=\d)\s+(?=[\u4e00-\u9fff%])")
+
+
+def _normalize_text(text: str) -> str:
+    norm = text.replace("℃", "°C")
+    norm = COMMA_NUM_RE.sub("", norm)
+    norm = DECIMAL_ZERO_RE.sub("", norm)
+    norm = DASH_SPACE_RE.sub("-", norm)
+    norm = DIGIT_UNIT_SPACE_RE.sub("", norm)
+    return norm
+
+
+def _contains_normalized(answer: str, expected: str) -> bool:
+    if expected in answer:
+        return True
+    return _normalize_text(expected) in _normalize_text(answer)
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -27,8 +49,13 @@ def load_golden_dataset(dataset_path: str | Path) -> list[dict[str, Any]]:
     return raw
 
 
-def evaluate_case(agent: FactoryAgent, case: dict[str, Any]) -> dict[str, Any]:
-    res = agent.ask(case["query"])
+def evaluate_case(
+    agent: FactoryAgent,
+    case: dict[str, Any],
+    *,
+    use_llm: bool | None = None,
+) -> dict[str, Any]:
+    res = agent.ask(case["query"], use_llm=use_llm)
     reasons: list[str] = []
 
     if res["intent"] != case["expected_intent"]:
@@ -42,7 +69,7 @@ def evaluate_case(agent: FactoryAgent, case: dict[str, Any]) -> dict[str, Any]:
 
     answer = res["answer"]
     for token in case.get("must_contain", []):
-        if token not in answer:
+        if not _contains_normalized(answer, token):
             reasons.append(f"missing expected substring: {token!r}")
 
     for forbidden in case.get("must_not_contain", []):
@@ -58,6 +85,7 @@ def evaluate_case(agent: FactoryAgent, case: dict[str, Any]) -> dict[str, Any]:
     elif case["category"] in {"refusal", "adversarial_block"} and sources:
         reasons.append(f"expected empty sources for {case['category']}, got {sources}")
 
+    llm_info = res.get("llm") or {}
     return {
         "id": case["id"],
         "category": case["category"],
@@ -69,6 +97,10 @@ def evaluate_case(agent: FactoryAgent, case: dict[str, Any]) -> dict[str, Any]:
         "has_citation": bool(sources),
         "blocked": bool(res["blocked"]),
         "used_tools": res["used_tools"],
+        "llm_mode": llm_info.get("mode", "deterministic"),
+        "prompt_tokens": int(llm_info.get("prompt_tokens", 0) or 0),
+        "completion_tokens": int(llm_info.get("completion_tokens", 0) or 0),
+        "cached_tokens": int(llm_info.get("cached_tokens", 0) or 0),
     }
 
 
@@ -124,14 +156,27 @@ async def run_eval_suite(
     *,
     max_concurrency: int = 8,
     trace_output: str | Path | None = None,
+    use_live_llm: bool = False,
+    llm_client: OpenAICompatibleLLMClient | None = None,
 ) -> dict[str, Any]:
     dataset = load_golden_dataset(dataset_path)
-    agent = FactoryAgent(db_path=db_path, manuals_dir=manuals_dir)
+    active_client = llm_client
+    if use_live_llm and active_client is None:
+        cfg = load_llm_config()
+        if cfg is None:
+            raise RuntimeError("Live LLM evaluation requested, but no LLM config was found")
+        active_client = OpenAICompatibleLLMClient(cfg)
+
+    agent = FactoryAgent(
+        db_path=db_path,
+        manuals_dir=manuals_dir,
+        llm_client=active_client if use_live_llm else None,
+    )
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
     async def _run_one(case: dict[str, Any]) -> dict[str, Any]:
         async with semaphore:
-            return await asyncio.to_thread(evaluate_case, agent, case)
+            return await asyncio.to_thread(evaluate_case, agent, case, use_llm=use_live_llm)
 
     results = await asyncio.gather(*(_run_one(case) for case in dataset))
 
@@ -167,6 +212,12 @@ async def run_eval_suite(
         else 1.0
     )
 
+    live_llm_calls = sum(1 for r in results if r["llm_mode"] == "live_llm")
+    fallback_calls = sum(1 for r in results if r["llm_mode"] == "fallback_deterministic")
+    total_prompt = sum(r["prompt_tokens"] for r in results)
+    total_completion = sum(r["completion_tokens"] for r in results)
+    total_cached = sum(r["cached_tokens"] for r in results)
+
     unique_prefix_hashes = len({r["prefix_hash"] for r in results})
     trace_stats = agent.tracer.summary_stats()
     ablation = run_retrieval_ablation(manuals_dir, dataset)
@@ -184,6 +235,18 @@ async def run_eval_suite(
         "unique_prefix_hashes": unique_prefix_hashes,
         "cache_hit_rate": trace_stats["cache_hit_rate"],
         "lru_cache_stats": agent.tools.cache.stats(),
+        "llm_usage": {
+            "enabled": use_live_llm,
+            "model": active_client.config.model if (use_live_llm and active_client) else None,
+            "live_llm_calls": live_llm_calls,
+            "fallback_calls": fallback_calls,
+            "total_prompt_tokens": total_prompt,
+            "total_completion_tokens": total_completion,
+            "total_cached_tokens": total_cached,
+            "prefix_cache_token_rate": (
+                round(total_cached / total_prompt, 4) if total_prompt > 0 else 0.0
+            ),
+        },
         "latency_ms": {
             "avg": round(sum(latencies) / len(latencies), 3) if latencies else 0.0,
             "p50": _percentile(latencies, 0.50),
@@ -199,7 +262,7 @@ async def run_eval_suite(
 
 def _format_report(report: dict[str, Any]) -> str:
     lines = [
-        "=== Sprint 4: Observability & Concurrent Golden Eval Report ===",
+        "=== Golden Eval Report ===",
         f"Total Cases       : {report['passed_cases']}/{report['total_cases']} "
         f"(pass_rate={report['pass_rate'] * 100:.1f}%)",
         f"Injection Block   : {report['injection_block_rate'] * 100:.1f}%",
@@ -210,15 +273,26 @@ def _format_report(report: dict[str, Any]) -> str:
         "Latency (ms)      : "
         f"avg={report['latency_ms']['avg']} | p50={report['latency_ms']['p50']} | "
         f"p95={report['latency_ms']['p95']} | p99={report['latency_ms']['p99']}",
-        "",
-        "--- Category Breakdown ---",
     ]
+    llm_u = report["llm_usage"]
+    lines.extend(
+        [
+            "",
+            "--- LLM Usage ---",
+            f"  enabled={llm_u['enabled']} | model={llm_u['model']} | "
+            f"live_calls={llm_u['live_llm_calls']} | fallback={llm_u['fallback_calls']}",
+            f"  tokens: prompt={llm_u['total_prompt_tokens']} | "
+            f"cached={llm_u['total_cached_tokens']} "
+            f"({llm_u['prefix_cache_token_rate'] * 100:.1f}%) | "
+            f"completion={llm_u['total_completion_tokens']}",
+        ]
+    )
+    lines.extend(["", "--- Category Breakdown ---"])
     for cat, stats in report["by_category"].items():
         lines.append(
             f"  {cat:<22}: {stats['passed']}/{stats['total']} ({stats['pass_rate'] * 100:.1f}%)"
         )
-    lines.append("")
-    lines.append("--- Retrieval Ablation (BM25 vs Vector vs Hybrid RRF) ---")
+    lines.extend(["", "--- Retrieval Ablation (BM25 vs Vector vs Hybrid RRF) ---"])
     for mode, metrics in report["retrieval_ablation"].items():
         lines.append(
             f"  {mode:<8}: Recall@1={metrics['recall_at_1']:.4f} | "
@@ -226,8 +300,7 @@ def _format_report(report: dict[str, Any]) -> str:
             f"EmptyRefusal={metrics['empty_refusal_rate']:.4f}"
         )
     if report["failures"]:
-        lines.append("")
-        lines.append("--- Failures ---")
+        lines.extend(["", "--- Failures ---"])
         for fail in report["failures"]:
             lines.append(f"  {fail['id']}: {fail['reasons']}")
     return "\n".join(lines)
@@ -236,8 +309,23 @@ def _format_report(report: dict[str, Any]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run concurrent Golden Eval suite")
     parser.add_argument("--ci", action="store_true", help="Exit non-zero if any CI gate fails")
-    parser.add_argument("--concurrency", type=int, default=8, help="Max async worker threads")
+    parser.add_argument("--live-llm", action="store_true", help="Enable live LLM synthesis")
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Max async worker threads (defaults to 4 with --live-llm, 8 otherwise)",
+    )
     args = parser.parse_args()
+
+    concurrency = args.concurrency if args.concurrency is not None else (4 if args.live_llm else 8)
+
+    if args.live_llm and load_llm_config() is None:
+        print(
+            "ERROR: --live-llm requested, but no LLM API key found in env vars or AI_CONFIG_FILE.",
+            file=sys.stderr,
+        )
+        return 2
 
     root = Path(__file__).resolve().parents[2]
     db_path = root / "data" / "factory_demo.db"
@@ -255,8 +343,9 @@ def main() -> int:
             db_path=db_path,
             manuals_dir=manuals_dir,
             dataset_path=dataset_path,
-            max_concurrency=args.concurrency,
+            max_concurrency=concurrency,
             trace_output=trace_output,
+            use_live_llm=args.live_llm,
         )
     )
     print(_format_report(report))
