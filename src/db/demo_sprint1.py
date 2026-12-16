@@ -22,8 +22,7 @@ def main() -> None:
             "WHERE dealer_code = ? AND status = ? AND created_at >= ?"
         )
         select_star_sql = (
-            "SELECT * FROM erp_orders "
-            "WHERE dealer_code = ? AND status = ? AND created_at >= ?"
+            "SELECT * FROM erp_orders WHERE dealer_code = ? AND status = ? AND created_at >= ?"
         )
         params = ("DEALER-001", "PRODUCING", "2026-12-01")
 
