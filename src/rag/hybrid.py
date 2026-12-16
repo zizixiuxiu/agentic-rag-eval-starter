@@ -29,9 +29,11 @@ def tokenize_bm25(text: str) -> list[str]:
     lowered = text.lower()
     tokens: list[str] = []
     for match in ASCII_WORD_RE.findall(lowered):
+        if match in {"sku", "ord"}:
+            continue
         tokens.append(match)
         if "-" in match:
-            tokens.extend(part for part in match.split("-") if part)
+            tokens.extend(part for part in match.split("-") if part and part not in {"sku", "ord"})
     for run in CJK_RUN_RE.findall(lowered):
         if len(run) == 1:
             tokens.append(run)
@@ -45,9 +47,15 @@ def tokenize_vector(text: str) -> list[str]:
     lowered = text.lower()
     tokens: list[str] = []
     for match in ASCII_WORD_RE.findall(lowered):
+        if match in {"sku", "ord"}:
+            continue
         tokens.append(match)
-        if len(match) >= 3:
-            tokens.extend(match[i : i + 3] for i in range(len(match) - 2))
+        for part in match.split("-"):
+            if not part or part in {"sku", "ord"}:
+                continue
+            tokens.append(part)
+            if len(part) >= 3:
+                tokens.extend(part[i : i + 3] for i in range(len(part) - 2))
     for run in CJK_RUN_RE.findall(lowered):
         if len(run) == 1:
             tokens.append(run)

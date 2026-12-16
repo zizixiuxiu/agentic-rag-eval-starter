@@ -1,3 +1,4 @@
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -13,7 +14,7 @@ class _Node:
 
 
 class LRUCache:
-    """Thread-unsafe O(1) LRU cache with optional TTL and hit-rate telemetry."""
+    """Thread-safe O(1) LRU cache with optional TTL and hit-rate telemetry."""
 
     def __init__(
         self,
@@ -26,6 +27,7 @@ class LRUCache:
         self.capacity = capacity
         self.ttl_seconds = ttl_seconds
         self._clock = clock
+        self._lock = threading.RLock()
         self._cache: dict[str, _Node] = {}
         self._head = _Node()
         self._tail = _Node()
@@ -54,53 +56,58 @@ class LRUCache:
         return node.expires_at is not None and self._clock() >= node.expires_at
 
     def get(self, key: str) -> Any | None:
-        node = self._cache.get(key)
-        if node is None:
-            self.misses += 1
-            return None
-        if self._is_expired(node):
-            self._remove(node)
-            del self._cache[key]
-            self.misses += 1
-            return None
-        self._remove(node)
-        self._add_to_head(node)
-        self.hits += 1
-        return node.value
-
-    def put(self, key: str, value: Any) -> None:
-        expires_at = self._clock() + self.ttl_seconds if self.ttl_seconds is not None else None
-        if key in self._cache:
-            node = self._cache[key]
-            node.value = value
-            node.expires_at = expires_at
+        with self._lock:
+            node = self._cache.get(key)
+            if node is None:
+                self.misses += 1
+                return None
+            if self._is_expired(node):
+                self._remove(node)
+                del self._cache[key]
+                self.misses += 1
+                return None
             self._remove(node)
             self._add_to_head(node)
-            return
+            self.hits += 1
+            return node.value
 
-        node = _Node(key=key, value=value, expires_at=expires_at)
-        self._cache[key] = node
-        self._add_to_head(node)
-        if len(self._cache) > self.capacity:
-            oldest = self._tail.prev
-            if oldest is not None and oldest is not self._head:
-                self._remove(oldest)
-                del self._cache[oldest.key]
+    def put(self, key: str, value: Any) -> None:
+        with self._lock:
+            expires_at = self._clock() + self.ttl_seconds if self.ttl_seconds is not None else None
+            if key in self._cache:
+                node = self._cache[key]
+                node.value = value
+                node.expires_at = expires_at
+                self._remove(node)
+                self._add_to_head(node)
+                return
+
+            node = _Node(key=key, value=value, expires_at=expires_at)
+            self._cache[key] = node
+            self._add_to_head(node)
+            if len(self._cache) > self.capacity:
+                oldest = self._tail.prev
+                if oldest is not None and oldest is not self._head:
+                    self._remove(oldest)
+                    del self._cache[oldest.key]
 
     @property
     def size(self) -> int:
-        return len(self._cache)
+        with self._lock:
+            return len(self._cache)
 
     @property
     def hit_rate(self) -> float:
-        total = self.hits + self.misses
-        return round(self.hits / total, 4) if total > 0 else 0.0
+        with self._lock:
+            total = self.hits + self.misses
+            return round(self.hits / total, 4) if total > 0 else 0.0
 
     def stats(self) -> dict[str, Any]:
-        return {
-            "size": self.size,
-            "capacity": self.capacity,
-            "hits": self.hits,
-            "misses": self.misses,
-            "hit_rate": self.hit_rate,
-        }
+        with self._lock:
+            return {
+                "size": self.size,
+                "capacity": self.capacity,
+                "hits": self.hits,
+                "misses": self.misses,
+                "hit_rate": self.hit_rate,
+            }

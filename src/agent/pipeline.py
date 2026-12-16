@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +9,7 @@ from agent.prompt import build_prompt_payload
 from agent.retry import run_with_retry
 from mcp_server.guard import open_readonly_connection
 from mcp_server.tools import FactoryMCPTools
+from observability.tracer import TraceCollector
 from rag.hybrid import HybridRetriever, load_manual_chunks
 
 ORDER_NO_RE = re.compile(r"\b(ORD-\d{4}-\d{3,})\b", re.IGNORECASE)
@@ -36,9 +37,15 @@ class FactoryAgent:
         db_path: str | Path,
         manuals_dir: str | Path,
         cache_capacity: int = 128,
+        retrieval_mode: str = "hybrid",
+        tracer: TraceCollector | None = None,
     ) -> None:
+        if retrieval_mode not in {"hybrid", "bm25", "vector"}:
+            raise ValueError(f"Unsupported retrieval_mode: {retrieval_mode}")
         self.db_path = Path(db_path)
         self.manuals_dir = Path(manuals_dir)
+        self.retrieval_mode = retrieval_mode
+        self.tracer = tracer or TraceCollector()
         self.tools = FactoryMCPTools(db_path=self.db_path, cache_capacity=cache_capacity)
         self.chunks = load_manual_chunks(self.manuals_dir)
         self.retriever = HybridRetriever(self.chunks)
@@ -64,10 +71,10 @@ class FactoryAgent:
             conn.close()
         return cats, colors
 
-    def _extract_sku_filters(self, query: str) -> dict[str, str]:
+    def _extract_sku_filters(self, query: str) -> tuple[dict[str, str], bool]:
         sku_match = SKU_CODE_RE.search(query)
         if sku_match:
-            return {"keyword": sku_match.group(1).upper()}
+            return {"keyword": sku_match.group(1).upper()}, True
 
         categories, colors = self._load_catalog_facets()
         filters: dict[str, str] = {}
@@ -87,7 +94,7 @@ class FactoryAgent:
             candidate = cleaned.strip()
             if candidate:
                 filters["keyword"] = candidate
-        return filters
+        return filters, False
 
     def _detect_intent(self, query: str) -> tuple[str, str]:
         order_match = ORDER_NO_RE.search(query)
@@ -101,13 +108,24 @@ class FactoryAgent:
         return "manual_qa", query
 
     def ask(self, query: str) -> dict[str, Any]:
-        started = time.perf_counter()
+        session = self.tracer.start_trace(query)
         nodes = ["guard_check"]
         request_dedup: dict[str, Any] = {}
 
-        if self._is_injection_or_write(query):
-            prompt_payload = build_prompt_payload(self._tool_schemas, query, [])
-            elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+        with session.span("guard_check") as span_attrs:
+            is_blocked = self._is_injection_or_write(query)
+            span_attrs["blocked"] = is_blocked
+
+        if is_blocked:
+            with session.span("prompt_cache") as cache_attrs:
+                prompt_payload = build_prompt_payload(self._tool_schemas, query, [])
+                cache_attrs["prefix_hash"] = prompt_payload["prefix_hash"][:16]
+            record = session.finish(
+                intent="blocked_injection",
+                blocked=True,
+                prefix_hash=prompt_payload["prefix_hash"],
+                metadata={"used_tools": [], "cache_hit": False, "retry_attempts": 0},
+            )
             return {
                 "query": query,
                 "intent": "blocked_injection",
@@ -120,15 +138,21 @@ class FactoryAgent:
                 "retrieved_chunks": [],
                 "prefix_hash": prompt_payload["prefix_hash"],
                 "trace": {
+                    "trace_id": record.trace_id,
                     "nodes": nodes,
-                    "latency_ms": elapsed_ms,
+                    "latency_ms": record.latency_ms,
                     "cache_hit": False,
                     "retry_attempts": 0,
+                    "spans": [asdict(s) for s in record.spans],
                 },
             }
 
         nodes.append("intent_route")
-        intent, target = self._detect_intent(query)
+        with session.span("intent_route") as route_attrs:
+            intent, target = self._detect_intent(query)
+            route_attrs["intent"] = intent
+            route_attrs["target"] = target
+
         used_tools: list[str] = []
         sources: list[str] = []
         retrieved_docs: list[dict[str, Any]] = []
@@ -138,20 +162,27 @@ class FactoryAgent:
 
         nodes.append("mcp_tool_and_rag")
         if intent == "order_trace":
-            retry_res = run_with_retry(
-                lambda: self.tools.call_tool("get_order_full_trace", {"order_no": target}),
-                idempotency_key=f"order:{target}",
-                dedup_store=request_dedup,
-            )
-            retry_attempts += retry_res.attempts
-            used_tools.append("get_order_full_trace")
-            tool_data = retry_res.value
-            cache_hit = bool(tool_data.get("cache_hit", False))
+            with session.span("mcp_tool_call", tool="get_order_full_trace") as mcp_attrs:
+                retry_res = run_with_retry(
+                    lambda: self.tools.call_tool("get_order_full_trace", {"order_no": target}),
+                    idempotency_key=f"order:{target}",
+                    dedup_store=request_dedup,
+                )
+                retry_attempts += retry_res.attempts
+                used_tools.append("get_order_full_trace")
+                tool_data = retry_res.value
+                cache_hit = bool(tool_data.get("cache_hit", False))
+                mcp_attrs["found"] = bool(tool_data.get("found", False))
+                mcp_attrs["cache_hit"] = cache_hit
 
             if tool_data.get("found") and tool_data.get("data"):
                 sku_code = tool_data["data"]["sku"]["sku_code"]
                 sources.extend(tool_data.get("sources", []))
-                rag_hits = self.retriever.search(f"{sku_code} {query}", top_k=2, mode="hybrid")
+                with session.span("rag_search", mode=self.retrieval_mode) as rag_attrs:
+                    rag_hits = self.retriever.search(
+                        f"{sku_code} {query}", top_k=2, mode=self.retrieval_mode
+                    )
+                    rag_attrs["hits"] = len(rag_hits)
                 for hit in rag_hits:
                     retrieved_docs.append(
                         {
@@ -164,36 +195,46 @@ class FactoryAgent:
                         sources.append(hit["source_ref"])
 
         elif intent == "sku_price_and_manual":
-            filters = self._extract_sku_filters(query)
-            retry_res = run_with_retry(
-                lambda: self.tools.call_tool("search_sku_catalog", filters),
-                idempotency_key=f"sku:{sorted(filters.items())}",
-                dedup_store=request_dedup,
-            )
-            retry_attempts += retry_res.attempts
-            used_tools.append("search_sku_catalog")
-            tool_data = retry_res.value
-            cache_hit = bool(tool_data.get("cache_hit", False))
-            sources.extend(tool_data.get("sources", []))
-
-            rag_query = query
-            if tool_data.get("items"):
-                sku_codes = " ".join(item["sku_code"] for item in tool_data["items"])
-                rag_query = f"{sku_codes} {query}"
-            rag_hits = self.retriever.search(rag_query, top_k=2, mode="hybrid")
-            for hit in rag_hits:
-                retrieved_docs.append(
-                    {
-                        "source_ref": hit["source_ref"],
-                        "score": hit["score"],
-                        "content": hit["chunk"].content,
-                    }
+            filters, explicit_sku = self._extract_sku_filters(query)
+            with session.span("mcp_tool_call", tool="search_sku_catalog") as mcp_attrs:
+                retry_res = run_with_retry(
+                    lambda: self.tools.call_tool("search_sku_catalog", filters),
+                    idempotency_key=f"sku:{sorted(filters.items())}",
+                    dedup_store=request_dedup,
                 )
-                if hit["source_ref"] not in sources:
-                    sources.append(hit["source_ref"])
+                retry_attempts += retry_res.attempts
+                used_tools.append("search_sku_catalog")
+                tool_data = retry_res.value
+                cache_hit = bool(tool_data.get("cache_hit", False))
+                mcp_attrs["count"] = int(tool_data.get("count", 0))
+                mcp_attrs["cache_hit"] = cache_hit
+
+            sources.extend(tool_data.get("sources", []))
+            matched_items = tool_data.get("items", [])
+
+            if not (explicit_sku and not matched_items):
+                rag_query = query
+                if matched_items:
+                    sku_codes = " ".join(item["sku_code"] for item in matched_items)
+                    rag_query = f"{sku_codes} {query}"
+                with session.span("rag_search", mode=self.retrieval_mode) as rag_attrs:
+                    rag_hits = self.retriever.search(rag_query, top_k=2, mode=self.retrieval_mode)
+                    rag_attrs["hits"] = len(rag_hits)
+                for hit in rag_hits:
+                    retrieved_docs.append(
+                        {
+                            "source_ref": hit["source_ref"],
+                            "score": hit["score"],
+                            "content": hit["chunk"].content,
+                        }
+                    )
+                    if hit["source_ref"] not in sources:
+                        sources.append(hit["source_ref"])
 
         else:
-            rag_hits = self.retriever.search(query, top_k=3, mode="hybrid")
+            with session.span("rag_search", mode=self.retrieval_mode) as rag_attrs:
+                rag_hits = self.retriever.search(query, top_k=3, mode=self.retrieval_mode)
+                rag_attrs["hits"] = len(rag_hits)
             for hit in rag_hits:
                 retrieved_docs.append(
                     {
@@ -206,16 +247,30 @@ class FactoryAgent:
                     sources.append(hit["source_ref"])
 
         nodes.append("prompt_cache")
-        prompt_payload = build_prompt_payload(self._tool_schemas, query, retrieved_docs)
+        with session.span("prompt_cache") as cache_attrs:
+            prompt_payload = build_prompt_payload(self._tool_schemas, query, retrieved_docs)
+            cache_attrs["prefix_hash"] = prompt_payload["prefix_hash"][:16]
 
         nodes.append("grounded_synthesis")
-        answer = self._synthesize_answer(
+        with session.span("grounded_synthesis"):
+            answer = self._synthesize_answer(
+                intent=intent,
+                target=target,
+                tool_data=tool_data,
+                retrieved_docs=retrieved_docs,
+            )
+
+        record = session.finish(
             intent=intent,
-            target=target,
-            tool_data=tool_data,
-            retrieved_docs=retrieved_docs,
+            blocked=False,
+            prefix_hash=prompt_payload["prefix_hash"],
+            metadata={
+                "used_tools": used_tools,
+                "cache_hit": cache_hit,
+                "retry_attempts": retry_attempts,
+                "sources_count": len(sources),
+            },
         )
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
 
         return {
             "query": query,
@@ -227,10 +282,12 @@ class FactoryAgent:
             "retrieved_chunks": retrieved_docs,
             "prefix_hash": prompt_payload["prefix_hash"],
             "trace": {
+                "trace_id": record.trace_id,
                 "nodes": nodes,
-                "latency_ms": elapsed_ms,
+                "latency_ms": record.latency_ms,
                 "cache_hit": cache_hit,
                 "retry_attempts": retry_attempts,
+                "spans": [asdict(s) for s in record.spans],
             },
         }
 
