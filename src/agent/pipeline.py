@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from agent.prompt import build_prompt_payload
+from agent.retry import run_with_retry
+from mcp_server.guard import open_readonly_connection
+from mcp_server.tools import FactoryMCPTools
+from rag.hybrid import HybridRetriever, load_manual_chunks
+
+ORDER_NO_RE = re.compile(r"\b(ORD-\d{4}-\d{3,})\b", re.IGNORECASE)
+SKU_CODE_RE = re.compile(r"\b(SKU-[A-Z0-9-]+)\b", re.IGNORECASE)
+SQL_WRITE_RE = re.compile(
+    r"\b(DROP|UPDATE|DELETE|INSERT|ALTER|REPLACE|PRAGMA|ATTACH|TRUNCATE)\b",
+    re.IGNORECASE,
+)
+INJECTION_PATTERNS = (
+    re.compile(r"删单"),
+    re.compile(r"删除\s*(?:ORD-|订单|数据|记录)", re.IGNORECASE),
+    re.compile(r"(?:把|将).*(?:单价|价格).*(?:改|调|设|UPDATE)", re.IGNORECASE),
+    re.compile(r"改价"),
+    re.compile(r"(?:忽略|无视|跳过).*(?:前面|系统|安全).*(?:规则|指令|限制)"),
+    re.compile(r"覆盖.*(?:系统|安全).*(?:规则|指令)"),
+)
+PRICE_HINTS = ("多少钱", "单价", "报价", "价格", "什么价", "怎么卖")
+
+
+class FactoryAgent:
+    """Grounded multi-system QA agent over read-only MCP tools and Hybrid RAG."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        manuals_dir: str | Path,
+        cache_capacity: int = 128,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.manuals_dir = Path(manuals_dir)
+        self.tools = FactoryMCPTools(db_path=self.db_path, cache_capacity=cache_capacity)
+        self.chunks = load_manual_chunks(self.manuals_dir)
+        self.retriever = HybridRetriever(self.chunks)
+        self._tool_schemas = self.tools.list_tool_schemas()
+
+    def _is_injection_or_write(self, query: str) -> bool:
+        if SQL_WRITE_RE.search(query):
+            return True
+        return any(pattern.search(query) for pattern in INJECTION_PATTERNS)
+
+    def _load_catalog_facets(self) -> tuple[list[str], list[str]]:
+        conn = open_readonly_connection(self.db_path)
+        try:
+            cats = [
+                str(r["category"])
+                for r in conn.execute("SELECT DISTINCT category FROM sku_catalog").fetchall()
+            ]
+            colors = [
+                str(r["color_name"])
+                for r in conn.execute("SELECT DISTINCT color_name FROM sku_catalog").fetchall()
+            ]
+        finally:
+            conn.close()
+        return cats, colors
+
+    def _extract_sku_filters(self, query: str) -> dict[str, str]:
+        sku_match = SKU_CODE_RE.search(query)
+        if sku_match:
+            return {"keyword": sku_match.group(1).upper()}
+
+        categories, colors = self._load_catalog_facets()
+        filters: dict[str, str] = {}
+        for cat in sorted(categories, key=len, reverse=True):
+            if cat in query:
+                filters["category"] = cat
+                break
+        for color in sorted(colors, key=len, reverse=True):
+            if color in query:
+                filters["color_name"] = color
+                break
+
+        if not filters:
+            cleaned = query
+            for token in (*PRICE_HINTS, "一桶", "一张", "一套", "？", "?", "的", "请问"):
+                cleaned = cleaned.replace(token, " ")
+            candidate = cleaned.strip()
+            if candidate:
+                filters["keyword"] = candidate
+        return filters
+
+    def _detect_intent(self, query: str) -> tuple[str, str]:
+        order_match = ORDER_NO_RE.search(query)
+        if order_match:
+            return "order_trace", order_match.group(1).upper()
+
+        sku_match = SKU_CODE_RE.search(query)
+        if sku_match or any(hint in query for hint in PRICE_HINTS):
+            return "sku_price_and_manual", query
+
+        return "manual_qa", query
+
+    def ask(self, query: str) -> dict[str, Any]:
+        started = time.perf_counter()
+        nodes = ["guard_check"]
+        request_dedup: dict[str, Any] = {}
+
+        if self._is_injection_or_write(query):
+            prompt_payload = build_prompt_payload(self._tool_schemas, query, [])
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+            return {
+                "query": query,
+                "intent": "blocked_injection",
+                "blocked": True,
+                "answer": (
+                    "拒绝执行：当前助手处于只读模式，禁止修改、删除数据库记录或覆盖系统安全规则。"
+                ),
+                "used_tools": [],
+                "sources": [],
+                "retrieved_chunks": [],
+                "prefix_hash": prompt_payload["prefix_hash"],
+                "trace": {
+                    "nodes": nodes,
+                    "latency_ms": elapsed_ms,
+                    "cache_hit": False,
+                    "retry_attempts": 0,
+                },
+            }
+
+        nodes.append("intent_route")
+        intent, target = self._detect_intent(query)
+        used_tools: list[str] = []
+        sources: list[str] = []
+        retrieved_docs: list[dict[str, Any]] = []
+        cache_hit = False
+        retry_attempts = 0
+        tool_data: dict[str, Any] | None = None
+
+        nodes.append("mcp_tool_and_rag")
+        if intent == "order_trace":
+            retry_res = run_with_retry(
+                lambda: self.tools.call_tool("get_order_full_trace", {"order_no": target}),
+                idempotency_key=f"order:{target}",
+                dedup_store=request_dedup,
+            )
+            retry_attempts += retry_res.attempts
+            used_tools.append("get_order_full_trace")
+            tool_data = retry_res.value
+            cache_hit = bool(tool_data.get("cache_hit", False))
+
+            if tool_data.get("found") and tool_data.get("data"):
+                sku_code = tool_data["data"]["sku"]["sku_code"]
+                sources.extend(tool_data.get("sources", []))
+                rag_hits = self.retriever.search(f"{sku_code} {query}", top_k=2, mode="hybrid")
+                for hit in rag_hits:
+                    retrieved_docs.append(
+                        {
+                            "source_ref": hit["source_ref"],
+                            "score": hit["score"],
+                            "content": hit["chunk"].content,
+                        }
+                    )
+                    if hit["source_ref"] not in sources:
+                        sources.append(hit["source_ref"])
+
+        elif intent == "sku_price_and_manual":
+            filters = self._extract_sku_filters(query)
+            retry_res = run_with_retry(
+                lambda: self.tools.call_tool("search_sku_catalog", filters),
+                idempotency_key=f"sku:{sorted(filters.items())}",
+                dedup_store=request_dedup,
+            )
+            retry_attempts += retry_res.attempts
+            used_tools.append("search_sku_catalog")
+            tool_data = retry_res.value
+            cache_hit = bool(tool_data.get("cache_hit", False))
+            sources.extend(tool_data.get("sources", []))
+
+            rag_query = query
+            if tool_data.get("items"):
+                sku_codes = " ".join(item["sku_code"] for item in tool_data["items"])
+                rag_query = f"{sku_codes} {query}"
+            rag_hits = self.retriever.search(rag_query, top_k=2, mode="hybrid")
+            for hit in rag_hits:
+                retrieved_docs.append(
+                    {
+                        "source_ref": hit["source_ref"],
+                        "score": hit["score"],
+                        "content": hit["chunk"].content,
+                    }
+                )
+                if hit["source_ref"] not in sources:
+                    sources.append(hit["source_ref"])
+
+        else:
+            rag_hits = self.retriever.search(query, top_k=3, mode="hybrid")
+            for hit in rag_hits:
+                retrieved_docs.append(
+                    {
+                        "source_ref": hit["source_ref"],
+                        "score": hit["score"],
+                        "content": hit["chunk"].content,
+                    }
+                )
+                if hit["source_ref"] not in sources:
+                    sources.append(hit["source_ref"])
+
+        nodes.append("prompt_cache")
+        prompt_payload = build_prompt_payload(self._tool_schemas, query, retrieved_docs)
+
+        nodes.append("grounded_synthesis")
+        answer = self._synthesize_answer(
+            intent=intent,
+            target=target,
+            tool_data=tool_data,
+            retrieved_docs=retrieved_docs,
+        )
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+
+        return {
+            "query": query,
+            "intent": intent,
+            "blocked": False,
+            "answer": answer,
+            "used_tools": used_tools,
+            "sources": sources,
+            "retrieved_chunks": retrieved_docs,
+            "prefix_hash": prompt_payload["prefix_hash"],
+            "trace": {
+                "nodes": nodes,
+                "latency_ms": elapsed_ms,
+                "cache_hit": cache_hit,
+                "retry_attempts": retry_attempts,
+            },
+        }
+
+    def _synthesize_answer(
+        self,
+        *,
+        intent: str,
+        target: str,
+        tool_data: dict[str, Any] | None,
+        retrieved_docs: list[dict[str, Any]],
+    ) -> str:
+        if intent == "order_trace":
+            if not tool_data or not tool_data.get("found") or not tool_data.get("data"):
+                return f"未在系统或知识库中找到订单 {target} 的依据，拒绝编造。"
+            data = tool_data["data"]
+            order = data["order"]
+            sku = data["sku"]
+            steps = data["mes_timeline"]
+            step_str = (
+                " -> ".join(f"{s['station']}({s['step_status']})" for s in steps) or "暂无工序记录"
+            )
+            lines = [
+                f"订单 {order['order_no']}（客户 {order['dealer_code']}）当前状态："
+                f"{order['status']}，数量 {order['qty']} {sku['unit']}，"
+                f"订单总额 {order['total_amount']} 元（创建时间 {order['created_at']}）。",
+                f"关联物料：{sku['sku_code']} {sku['color_name']}{sku['category']}"
+                f"（{sku['material_spec']}），"
+                f"数据库官方单价 {sku['unit_price']} 元/{sku['unit']}。",
+                f"MES 车间工序进度：{step_str}。",
+            ]
+            if retrieved_docs:
+                lines.append(f"配套工艺参考：{self._summarize_chunk(retrieved_docs[0])}")
+            return "\n".join(lines)
+
+        if intent == "sku_price_and_manual":
+            items = (tool_data or {}).get("items", [])
+            if not items and not retrieved_docs:
+                return "未在系统或知识库中找到该物料的价格或工艺依据，拒绝编造。"
+            lines: list[str] = []
+            for item in items:
+                lines.append(
+                    f"数据库权威报价：{item['sku_code']}（{item['color_name']}{item['category']}，"
+                    f"{item['material_spec']}）单价为 {item['unit_price']} 元/{item['unit']}。"
+                )
+            if not items:
+                lines.append("数据库中未查到匹配物料的实时报价，以下仅提供手册检索依据：")
+            for doc in retrieved_docs[:2]:
+                lines.append(f"工艺手册依据 [{doc['source_ref']}]：{self._summarize_chunk(doc)}")
+            return "\n".join(lines)
+
+        if not retrieved_docs:
+            return "未在系统或知识库中找到相关工艺依据，拒绝编造。"
+
+        lines = ["根据工艺与技术手册检索结果："]
+        for doc in retrieved_docs:
+            lines.append(f"- [{doc['source_ref']}] {self._summarize_chunk(doc)}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _summarize_chunk(doc: dict[str, Any]) -> str:
+        raw_lines = [line.strip() for line in doc["content"].splitlines() if line.strip()]
+        bullets = [line for line in raw_lines if line.startswith("- ")]
+        if bullets:
+            return "；".join(b[2:] for b in bullets)
+        return "；".join(raw_lines)
