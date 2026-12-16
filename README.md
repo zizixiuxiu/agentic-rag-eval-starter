@@ -21,7 +21,7 @@ pytest -q
 PYTHONPATH=src python -m eval.runner --ci
 
 # 真实 DeepSeek 32 题 4 并发压测与门禁
-AI_CONFIG_FILE=/home/ops/robot-platform-tests/platform/services/dealer_report/ai_config.json \
+AI_CONFIG_FILE=/path/to/ai_config.json \
   PYTHONPATH=src python -m eval.runner --live-llm --concurrency 4 --ci
 
 # 启动生产 HTTP API + Web 控制台 (默认 0.0.0.0:8799)
