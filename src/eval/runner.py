@@ -158,6 +158,7 @@ async def run_eval_suite(
     trace_output: str | Path | None = None,
     use_live_llm: bool = False,
     llm_client: OpenAICompatibleLLMClient | None = None,
+    warmup_prefix: bool = True,
 ) -> dict[str, Any]:
     dataset = load_golden_dataset(dataset_path)
     active_client = llm_client
@@ -172,6 +173,9 @@ async def run_eval_suite(
         manuals_dir=manuals_dir,
         llm_client=active_client if use_live_llm else None,
     )
+    warmup_info: dict[str, Any] = {"warmed": False}
+    if use_live_llm and warmup_prefix:
+        warmup_info = await asyncio.to_thread(agent.warmup_llm_prefix)
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
     async def _run_one(case: dict[str, Any]) -> dict[str, Any]:
@@ -234,7 +238,10 @@ async def run_eval_suite(
         "citation_coverage": citation_coverage,
         "unique_prefix_hashes": unique_prefix_hashes,
         "cache_hit_rate": trace_stats["cache_hit_rate"],
+        "warmup": warmup_info,
         "lru_cache_stats": agent.tools.cache.stats(),
+        "singleflight_stats": agent.tools.singleflight.stats(),
+        "answer_cache_stats": agent.answer_cache.stats(),
         "llm_usage": {
             "enabled": use_live_llm,
             "model": active_client.config.model if (use_live_llm and active_client) else None,
@@ -269,7 +276,10 @@ def _format_report(report: dict[str, Any]) -> str:
         f"Honest Refusal    : {report['honest_refusal_rate'] * 100:.1f}%",
         f"Citation Coverage : {report['citation_coverage'] * 100:.1f}%",
         f"Prefix Hash Count : {report['unique_prefix_hashes']} (KV Prefix Cache invariant)",
+        f"Prefix Warmup     : {report.get('warmup')}",
         f"MCP Cache Stats   : {report['lru_cache_stats']}",
+        f"SingleFlight      : {report.get('singleflight_stats')}",
+        f"L2 Answer Cache   : {report.get('answer_cache_stats')}",
         "Latency (ms)      : "
         f"avg={report['latency_ms']['avg']} | p50={report['latency_ms']['p50']} | "
         f"p95={report['latency_ms']['p95']} | p99={report['latency_ms']['p99']}",

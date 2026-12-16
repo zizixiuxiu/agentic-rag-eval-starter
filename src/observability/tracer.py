@@ -141,6 +141,8 @@ class TraceCollector:
                 "p95_latency_ms": 0.0,
                 "blocked_count": 0,
                 "cache_hit_rate": 0.0,
+                "answer_cache_hits": 0,
+                "answer_cache_hit_rate": 0.0,
                 "total_prompt_tokens": 0,
                 "total_completion_tokens": 0,
                 "total_cached_tokens": 0,
@@ -151,6 +153,8 @@ class TraceCollector:
         cache_eligible = [r for r in recs if r.metadata.get("used_tools")]
         cache_hits = sum(1 for r in cache_eligible if r.metadata.get("cache_hit"))
         cache_hit_rate = round(cache_hits / len(cache_eligible), 4) if cache_eligible else 0.0
+        ans_hits = sum(1 for r in recs if r.metadata.get("answer_cache_hit"))
+        ans_hit_rate = round(ans_hits / len(recs), 4)
         prompt_tokens = sum(int(r.metadata.get("prompt_tokens", 0) or 0) for r in recs)
         completion_tokens = sum(int(r.metadata.get("completion_tokens", 0) or 0) for r in recs)
         cached_tokens = sum(int(r.metadata.get("cached_tokens", 0) or 0) for r in recs)
@@ -162,6 +166,8 @@ class TraceCollector:
             "p95_latency_ms": _percentile(latencies, 0.95),
             "blocked_count": blocked_count,
             "cache_hit_rate": cache_hit_rate,
+            "answer_cache_hits": ans_hits,
+            "answer_cache_hit_rate": ans_hit_rate,
             "total_prompt_tokens": prompt_tokens,
             "total_completion_tokens": completion_tokens,
             "total_cached_tokens": cached_tokens,

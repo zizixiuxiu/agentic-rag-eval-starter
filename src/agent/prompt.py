@@ -26,27 +26,45 @@ def build_prompt_payload(
     user_query: str,
     retrieved_context: list[dict[str, Any]] | None = None,
     verified_facts: str | None = None,
+    static_knowledge: str | None = None,
 ) -> dict[str, Any]:
-    """Place immutable static system/tool prefix first for KV Prefix Cache hits."""
+    """Place immutable static system/tool/manual prefix first for KV Prefix Cache hits."""
     canonical_tools = json.dumps(
         tool_schemas,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
-    static_prefix = f"[SYSTEM]\n{SYSTEM_PROMPT}\n\n[TOOLS]\n{canonical_tools}"
+    prefix_parts = [
+        f"[SYSTEM]\n{SYSTEM_PROMPT}",
+        f"[TOOLS]\n{canonical_tools}",
+    ]
+    if static_knowledge:
+        prefix_parts.append(f"[STATIC_MANUALS]\n{static_knowledge}")
+    static_prefix = "\n\n".join(prefix_parts)
     prefix_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()
 
-    context_blocks: list[str] = []
-    if verified_facts:
-        context_blocks.append(f"[VERIFIED_FACTS]\n{verified_facts}")
-    for item in retrieved_context or []:
-        ref = item.get("source_ref", "unknown")
-        content = item.get("content", "")
-        context_blocks.append(f"- [{ref}] {content}")
-    context_text = "\n".join(context_blocks) if context_blocks else "(no retrieved documents)"
+    suffix_blocks: list[str] = []
+    sorted_ctx = sorted(retrieved_context or [], key=lambda item: str(item.get("source_ref", "")))
+    if static_knowledge:
+        if sorted_ctx:
+            refs = ", ".join(str(item.get("source_ref", "unknown")) for item in sorted_ctx)
+            suffix_blocks.append(f"[MATCHED_SOURCES]\n{refs}")
+    else:
+        if sorted_ctx:
+            manual_lines = [
+                f"- [{item.get('source_ref', 'unknown')}] {item.get('content', '')}"
+                for item in sorted_ctx
+            ]
+            suffix_blocks.append("[MANUAL_CONTEXT]\n" + "\n".join(manual_lines))
+        else:
+            suffix_blocks.append("[MANUAL_CONTEXT]\n(no retrieved documents)")
 
-    dynamic_suffix = f"[CONTEXT]\n{context_text}\n\n[USER_QUERY]\n{user_query.strip()}"
+    if verified_facts:
+        suffix_blocks.append(f"[VERIFIED_FACTS]\n{verified_facts}")
+    suffix_blocks.append(f"[USER_QUERY]\n{user_query.strip()}")
+
+    dynamic_suffix = "\n\n".join(suffix_blocks)
     return {
         "prefix": static_prefix,
         "prefix_hash": prefix_hash,

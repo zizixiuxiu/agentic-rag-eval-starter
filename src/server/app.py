@@ -257,12 +257,20 @@ CONSOLE_HTML = """<!DOCTYPE html>
             <div class="val" id="mLatency">0 / 0</div>
           </div>
           <div class="metric-box">
-            <div class="label">LRU 缓存命中率</div>
+            <div class="label">L1 LLM KV 缓存命中</div>
+            <div class="val" id="mTokens">0.0%</div>
+          </div>
+          <div class="metric-box">
+            <div class="label">L2 MCP LRU + SingleFlight</div>
             <div class="val" id="mLru">0.0%</div>
           </div>
           <div class="metric-box">
-            <div class="label">LLM Cached Tokens</div>
-            <div class="val" id="mTokens">0 / 0</div>
+            <div class="label">L2 工艺答案缓存命中</div>
+            <div class="val" id="mAnsCache">0 hits</div>
+          </div>
+          <div class="metric-box">
+            <div class="label">手册版本指纹</div>
+            <div class="val" id="mManualVer">-</div>
           </div>
         </div>
       </div>
@@ -323,11 +331,15 @@ async function refreshStatus() {
     m.trace_stats.count + ' / ' + m.trace_stats.blocked_count;
   document.getElementById('mLatency').textContent =
     m.trace_stats.p50_latency_ms + ' / ' + m.trace_stats.p95_latency_ms;
+  const sf = (m.singleflight && m.singleflight.coalesced) || 0;
   document.getElementById('mLru').textContent =
-    (m.lru_cache.hit_rate * 100).toFixed(1) + '% (' + m.lru_cache.hits + '/' +
-    (m.lru_cache.hits + m.lru_cache.misses) + ')';
+    (m.lru_cache.hit_rate * 100).toFixed(1) + '% (coalesced ' + sf + ')';
   document.getElementById('mTokens').textContent =
-    m.trace_stats.total_cached_tokens + ' / ' + m.trace_stats.total_prompt_tokens;
+    (m.trace_stats.prefix_cache_token_rate * 100).toFixed(1) + '% (' +
+    m.trace_stats.total_cached_tokens + '/' + m.trace_stats.total_prompt_tokens + ')';
+  const ac = m.answer_cache || {hits: 0, manuals_version: '-'};
+  document.getElementById('mAnsCache').textContent = ac.hits + ' hits';
+  document.getElementById('mManualVer').textContent = ac.manuals_version || '-';
 
   const tbody = document.getElementById('tracesBody');
   tbody.innerHTML = t.traces.map(r => (
@@ -503,6 +515,11 @@ def create_http_server(host: str, port: int, state: AppState) -> ThreadingHTTPSe
                     {
                         "trace_stats": state.agent.tracer.summary_stats(),
                         "lru_cache": state.agent.tools.cache.stats(),
+                        "singleflight": state.agent.tools.singleflight.stats(),
+                        "answer_cache": {
+                            **state.agent.answer_cache.stats(),
+                            "manuals_version": state.agent.manuals_version[:12],
+                        },
                         "llm_configured": state.llm_client is not None,
                         "llm_model": state.llm_client.config.model if state.llm_client else None,
                     },
@@ -613,6 +630,9 @@ def main() -> int:
         dataset_path=dataset_path,
         llm_client=llm_client,
     )
+
+    if llm_client is not None:
+        threading.Thread(target=state.agent.warmup_llm_prefix, daemon=True).start()
 
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8799"))
